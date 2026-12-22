@@ -288,6 +288,8 @@ Operational assumptions:
 | `enable_all_http_auth` (FE, HTTP 8030) | **on**, **not runtime-mutable** *(maintainer, M19)* | On **IS** the supported production posture. Turning it off requires editing `fe.conf` and restarting — deliberately not an `ADMIN SET` command, so disabling authentication is a recorded on-disk decision. A migration aid for clusters upgrading from a release where it defaulted off, not a supported steady state | On: §4.8 (11) (**authentication**) applies unconditionally and a bypass is `VALID`; authorization is the separate, narrower §4.8 (12) with recorded gaps. Off: knob flipped toward the less-secure side → `OUT-OF-MODEL: non-default-build`. Note the effective value may come from `fe_custom.conf`, not `fe.conf` |
 | `enable_all_http_auth` (BE, webserver 8040) | **off**, **not runtime-mutable** *(maintainer, M19)* | Unchanged in this release — only the FE default was flipped. BE 8040 is a Zone-2 port (§4.4) that operators are already required to keep off end-user networks, so the compatibility cost of flipping it was judged to outweigh the gain. Changing it requires editing `be.conf` and restarting (`DEFINE_Bool`, not `DEFINE_mBool`) | Off: BE 8040 handlers declared with the `NONE` privilege type answer without credentials → `BY-DESIGN: property-disclaimed` (§4.9), not `VALID` |
 | `query_audit_always_on` (FE) | **off**, **not runtime-mutable** *(maintainer, M20)* | Opt-in posture for deployments that must audit every query. Changing it requires editing `fe.conf` and restarting the FE — deliberately not an `ADMIN SET` command, so turning query audit back into an ADMIN choice is a recorded on-disk decision | On: §4.8 (13) applies, and a supported entry that still turns query audit off or hollows it out is `VALID`. Off: an ADMIN turning query audit off stays `OUT-OF-MODEL: adversary-not-in-scope` (M3). As with `enable_all_http_auth`, the effective value may come from `fe_custom.conf`, not `fe.conf`; read it back with `ADMIN SHOW FRONTEND CONFIG` |
+| `fe_meta_auth_token` (FE) | **empty**, **not runtime-mutable** | Set the same nonempty secret on every FE before deployment (§4.10) | A configured token adds a shared-secret check to node validation on protected FE metadata HTTP endpoints. The empty default uses node validation alone |
+| `jdbc_driver_secure_path` and `jdbc_driver_url_white_list` (FE) | **`*`** and **empty**, respectively, **not runtime-mutable** | Restrict explicit driver JAR locations to operator-approved sources (§4.10) | The path restriction matches configured locations by component. The URL allowlist, when set, additionally requires an exact match. Catalog DDL also enforces mandatory driver-path validation |
 | `auth_type` | native | LDAP / Kerberos / OIDC are non-default backends | Out of this row's scope (handled in family row 4) |
 | Cluster shape: `on-prem` vs `cloud/` | on-prem | Both shapes supported *(maintainer, Q2)* | Cloud adds Meta Service component (family row 3); cloud has additional tenant-boundary claim per §4.8 |
 
@@ -380,6 +382,7 @@ caller's privilege check *with the flag on* — go unfound.
 | FE 9020 (RPC) | all parameters | **trusted (Zone-2)** *(maintainer, Q1)* | operator: network isolation |
 | FE 9010 (edit log) | all parameters | **trusted (Zone-2)** | operator: network isolation |
 | BE 8060 (BRPC) | all parameters | **trusted (Zone-2)** *(maintainer, Q1)* | operator: network isolation |
+| FE HTTP 8030, protected FE metadata service endpoints | **FE peers** | Require node validation and, when configured, the shared `fe_meta_auth_token`. Keep this traffic on the cluster network (§4.10) |
 | BE 8040 (webserver) | all requests | **trusted (Zone-2)** | operator: do not expose to authenticated end-users (§4.11). `enable_all_http_auth` still defaults **off** here — only the FE default was flipped *(maintainer, M19)* — so handlers declared with the `NONE` privilege type answer without credentials in default config. Network isolation is the control |
 | BE 9050 (heartbeat) | FE→BE control msgs | **trusted (Zone-2)** | operator: network isolation |
 | BE 9060 (BE↔BE) | fragment exec, data transfer | **trusted (Zone-2)** | operator: network isolation |
@@ -808,8 +811,18 @@ The operator MUST:
    discipline is load-bearing in default config.
 5. **Audit every external catalog** before connecting it
    *(maintainer, Q8)*.
-6. **Audit every JDBC driver JAR** before attaching a JDBC catalog
-   that uses it.
+6. **Audit every JDBC driver JAR and restrict where it can be loaded
+   from** before attaching a catalog that uses one. Keep the local
+   driver directory under operator control. For explicit driver URLs,
+   configure semicolon-separated approved local or network locations in
+   `jdbc_driver_secure_path`. Its default `*` and a blank value leave
+   this location restriction open. Use `jdbc_driver_url_white_list`
+   when exact URL allowlisting is needed. Set these FE options on disk
+   and restart each FE when changing them. In JDBC catalogs and the
+   JDBC metastore variants of Iceberg and Paimon, catalog creation and
+   alteration also validate driver paths. A bare JAR name resolves
+   under the connector's driver directory. Keep reviewing the JARs
+   served by every allowed source.
 7. **Deploy on a Linux host the operator controls.**
 8. **For cloud deployments**, rely on the Meta Service's per-tenant
    isolation (§4.8 (7)); additionally enforce K8s `NetworkPolicy` /
@@ -828,19 +841,22 @@ The operator MUST:
     them issue HTTP requests from FE to attacker-chosen URLs (SSRF)
     via Iceberg REST catalog. If you must grant it more broadly,
     apply network egress controls at the FE host level.
-12. **Keep `enable_all_http_auth` on, and migrate HTTP callers onto
-    credentials** *(maintainer, M19)*. It ships on; do not turn it
-    off. When upgrading from a release where it defaulted off, the
+12. **Require effective `enable_all_http_auth=true` on every FE before
+    serving client traffic, and migrate protected HTTP callers onto
+    credentials** *(maintainer, M19)*. The FE default on this branch is
+    `true`. Keep BE port 8040 isolated as required by §4.4. When
+    upgrading from a release where the FE flag defaulted off, the
     migration the operator owes:
     (a) enumerate everything that calls the FE 8030 `/api/**` and
     `/rest/v2/**` surface — monitoring and alerting agents, load
     tooling, health probes, Kubernetes liveness/readiness checks,
-    internal ops scripts. FE `/metrics` and BE 8040 are not affected;
-    scrapers pointed only at those need no change;
-    (b) give each of them credentials (HTTP Basic) and a Doris user
-    with only the privileges it needs;
-    (c) verify in staging before upgrading production — anything
-    still polling anonymously will start getting 401;
+    internal ops scripts. FE `/metrics` and `/api/health` remain public
+    by design. Cluster-internal token-based callers retain their
+    service credentials (§4.6);
+    (b) give protected user-facing callers credentials (HTTP Basic)
+    and a Doris user with only the privileges it needs;
+    (c) verify in staging before upgrading production that protected
+    callers can authenticate;
     (d) **check `fe_custom.conf`, not only `fe.conf`.** It is read
     after `fe.conf` and overwrites it, and an earlier release where
     this flag was mutable may have persisted
@@ -871,6 +887,16 @@ The operator MUST:
     afterwards. Check both `fe.conf` and `fe_custom.conf` on every FE, and
     restrict port forwards and proxies that can make untrusted clients
     appear to originate from the FE host.
+
+14. **Configure FE metadata HTTP authentication before deployment.**
+    On releases supporting `fe_meta_auth_token`, set the same nonempty,
+    randomly generated secret in the `fe.conf` of every FE before the
+    first FE starts. Check all effective configuration files for
+    conflicting values. The setting is available from 4.0.8 in the 4.0
+    series and 4.1.4 in the 4.1 series. Keep the value confidential.
+    Protected FE metadata requests must pass node validation and
+    present the matching secret. Inconsistent values can interrupt
+    metadata synchronization. Keep the network perimeter in place.
 
 ---
 
